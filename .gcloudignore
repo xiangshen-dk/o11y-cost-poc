@@ -1,0 +1,68 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+
+# Virtual environments  
+venv/
+ENV/
+env/
+.venv/
+
+# Testing
+.coverage
+.pytest_cache/
+htmlcov/
+.tox/
+tests/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Git
+.git/
+.gitignore
+
+# Environment files (but keep .env.example)
+.env
+.env.local
+*.env
+!.env.example
+
+# Documentation (but keep README.md for pyproject.toml)
+docs/
+arch.png
+prd.md
+# Don't exclude README.md as it's referenced in pyproject.toml
+!README.md
+
+# Google Cloud
+service-account-key.json
+gcloud-key.json
+credentials.json
+
+# Build artifacts
+uv.lock
+cloudbuild.yaml
+setup-scheduler.sh
+LICENSE

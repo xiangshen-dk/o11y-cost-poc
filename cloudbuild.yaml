@@ -1,0 +1,59 @@
+# Cloud Build configuration for deploying Cloud Run Job
+steps:
+  # Build the container image
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/cloud-cost-metrics:$COMMIT_SHA'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/cloud-cost-metrics:latest'
+      - '.'
+
+  # Push the image to Container Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - '--all-tags'
+      - 'gcr.io/$PROJECT_ID/cloud-cost-metrics'
+
+  # Deploy as Cloud Run Job
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'jobs'
+      - 'deploy'
+      - 'cloud-cost-metrics'
+      - '--image'
+      - 'gcr.io/$PROJECT_ID/cloud-cost-metrics:$COMMIT_SHA'
+      - '--region'
+      - '${_REGION}'
+      - '--memory'
+      - '1Gi'
+      - '--cpu'
+      - '1'
+      - '--timeout'
+      - '600'  # 10 minutes timeout
+      - '--max-retries'
+      - '1'
+      - '--parallelism'
+      - '1'
+      - '--task-timeout'
+      - '600'
+      - '--set-env-vars'
+      - 'GCP_PROJECT_ID=$PROJECT_ID'
+
+# Substitutions (can be overridden)
+substitutions:
+  _REGION: us-central1
+
+# Build configuration
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: 'E2_HIGHCPU_8'
+
+# Images to be pushed to Container Registry
+images:
+  - 'gcr.io/$PROJECT_ID/cloud-cost-metrics:$COMMIT_SHA'
+  - 'gcr.io/$PROJECT_ID/cloud-cost-metrics:latest'
