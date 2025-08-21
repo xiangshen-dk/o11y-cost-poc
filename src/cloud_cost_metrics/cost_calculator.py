@@ -11,19 +11,31 @@ from .metrics_collector import MetricsCollector
 from .pricing_service import PricingService
 from .metrics_publisher import MetricsPublisher
 from .cloudrun_config import CloudRunConfigService
+from .gce_metrics_collector import GCEMetricsCollector
+from .gce_pricing_service import GCEPricingService
+from .gce_config_service import GCEConfigService
 
 logger = structlog.get_logger()
 
 
 class CostCalculator:
-    """Calculates estimated costs for Cloud Run services."""
+    """Calculates estimated costs for Cloud Run services and GCE instances."""
     
     def __init__(self, config: Config):
         self.config = config
+        
+        # Cloud Run components
         self.metrics_collector = MetricsCollector(config)
         self.pricing_service = PricingService(config)
-        self.metrics_publisher = MetricsPublisher(config)
         self.cloudrun_config = CloudRunConfigService(config)
+        
+        # GCE components
+        self.gce_metrics_collector = GCEMetricsCollector(config)
+        self.gce_pricing_service = GCEPricingService(config)
+        self.gce_config_service = GCEConfigService(config)
+        
+        # Shared publisher
+        self.metrics_publisher = MetricsPublisher(config)
     
     @retry(
         stop=stop_after_attempt(3),
@@ -44,10 +56,27 @@ class CostCalculator:
             end_time = self._get_cloud_time()
             start_time = end_time - timedelta(minutes=self.config.metrics_interval_minutes)
             
-            usage_data = self.metrics_collector.collect_cloudrun_metrics(
-                start_time, end_time
-            )
-            logger.info("Collected usage metrics", count=len(usage_data))
+            # Collect metrics based on service type
+            cloudrun_data = []
+            gce_data = []
+            
+            if self.config.service_type in ["cloudrun", "all"]:
+                cloudrun_data = self.metrics_collector.collect_cloudrun_metrics(
+                    start_time, end_time
+                )
+                logger.info("Collected Cloud Run metrics", count=len(cloudrun_data))
+            
+            if self.config.service_type in ["gce", "all"]:
+                gce_data = self.gce_metrics_collector.collect_gce_metrics(
+                    start_time, end_time
+                )
+                # Enrich GCE metrics with instance configuration
+                if gce_data:
+                    gce_data = self.gce_config_service.enrich_metrics_with_config(gce_data)
+                logger.info("Collected GCE metrics", count=len(gce_data))
+            
+            usage_data = cloudrun_data + gce_data
+            logger.info("Total usage metrics collected", count=len(usage_data))
             
             # Log details about collected metrics
             if usage_data:
@@ -56,11 +85,31 @@ class CostCalculator:
                 logger.info("No usage data collected - will publish zero values")
             
             # Step 2: Get pricing information
-            pricing_data = self.pricing_service.get_cloudrun_pricing()
-            logger.info("Retrieved pricing data")
+            pricing_data = {}
+            
+            if self.config.service_type in ["cloudrun", "all"]:
+                cloudrun_pricing = self.pricing_service.get_cloudrun_pricing()
+                pricing_data.update(cloudrun_pricing)
+                logger.info("Retrieved Cloud Run pricing")
+            
+            if self.config.service_type in ["gce", "all"]:
+                gce_pricing = self.gce_pricing_service.get_gce_pricing()
+                pricing_data.update(gce_pricing)
+                logger.info("Retrieved GCE pricing")
+            
+            logger.info("Total pricing data retrieved", count=len(pricing_data))
             
             # Step 3: Calculate estimated costs
-            cost_metrics = self._calculate_costs(usage_data, pricing_data)
+            cost_metrics = []
+            
+            if cloudrun_data or (not cloudrun_data and not gce_data and self.config.service_type in ["cloudrun", "all"]):
+                cloudrun_costs = self._calculate_cloudrun_costs(cloudrun_data, pricing_data)
+                cost_metrics.extend(cloudrun_costs)
+            
+            if gce_data or (not cloudrun_data and not gce_data and self.config.service_type in ["gce", "all"]):
+                gce_costs = self._calculate_gce_costs(gce_data, pricing_data)
+                cost_metrics.extend(gce_costs)
+            
             logger.info("Calculated costs", metrics_count=len(cost_metrics))
             
             # Step 4: Publish cost metrics to Cloud Monitoring
@@ -122,7 +171,7 @@ class CostCalculator:
                         source="system")
             return current_time
     
-    def _calculate_costs(
+    def _calculate_cloudrun_costs(
         self, 
         usage_data: List[Dict[str, Any]], 
         pricing_data: Dict[str, float]
@@ -275,6 +324,140 @@ class CostCalculator:
                 resource_count=len(usage_info["resources"]),
                 cost=estimated_cost,
                 is_zero_value=(usage_info["total_usage"] == 0)
+            )
+        
+        return cost_metrics
+    
+    def _calculate_gce_costs(
+        self, 
+        usage_data: List[Dict[str, Any]], 
+        pricing_data: Dict[str, float]
+    ) -> List[Dict[str, Any]]:
+        """
+        Calculate estimated costs for GCE instances.
+        
+        Args:
+            usage_data: List of GCE usage metrics with labels
+            pricing_data: Map of metric to price per unit
+            
+        Returns:
+            List of aggregated cost metrics for GCE
+        """
+        # Aggregate usage by GCE SKU category
+        sku_usage = {}
+        for category, metrics in self.config.gce_sku_categories.items():
+            sku_usage[category] = {
+                "total_usage": 0.0,
+                "instances": {},  # Track per-instance usage
+                "machine_types": set(),
+            }
+        
+        # If no usage data, create zero-value metrics
+        if not usage_data:
+            cost_metrics = []
+            for category in self.config.gce_sku_categories.keys():
+                cost_metrics.append({
+                    "sku_category": f"gce_{category}",
+                    "cost": 0.0,
+                    "usage_value": 0.0,
+                    "price_per_unit": 0.0,
+                    "instance_count": 0,
+                    "labels": {
+                        "sku_type": f"gce_{category}",
+                        "service_type": "gce",
+                        "aggregation": "project_total",
+                    },
+                })
+            return cost_metrics
+        
+        # Aggregate GCE usage data
+        for usage in usage_data:
+            metric_type = usage["metric_type"]
+            value = usage.get("value", 0.0)
+            instance_id = usage.get("instance_id", "unknown")
+            machine_type = usage.get("machine_type", "unknown")
+            zone = usage.get("zone", "unknown")
+            
+            # Find which SKU category this metric belongs to
+            for category, metrics in self.config.gce_sku_categories.items():
+                if metric_type in metrics:
+                    sku_usage[category]["total_usage"] += value
+                    
+                    # Track per-instance usage
+                    if instance_id not in sku_usage[category]["instances"]:
+                        sku_usage[category]["instances"][instance_id] = {
+                            "usage": 0.0,
+                            "machine_type": machine_type,
+                            "zone": zone,
+                        }
+                    sku_usage[category]["instances"][instance_id]["usage"] += value
+                    sku_usage[category]["machine_types"].add(machine_type)
+                    break
+        
+        # Calculate costs for each GCE SKU category
+        cost_metrics = []
+        for category, usage_info in sku_usage.items():
+            price_per_unit = 0.0
+            estimated_cost = 0.0
+            
+            if category == "compute_time":
+                # For compute time, we need machine-type specific pricing
+                for instance_id, instance_info in usage_info["instances"].items():
+                    machine_type = instance_info["machine_type"]
+                    zone = instance_info["zone"]
+                    
+                    # Get machine-type specific price
+                    machine_price = self.gce_pricing_service.get_machine_type_price(
+                        machine_type, zone
+                    )
+                    if machine_price is None:
+                        # Fall back to generic pricing
+                        first_metric = self.config.gce_sku_categories[category][0]
+                        machine_price = pricing_data.get(first_metric, 0.04)  # Default $0.04/hour
+                    
+                    # Uptime is in seconds, convert to hours
+                    hours = instance_info["usage"] / 3600.0
+                    estimated_cost += hours * machine_price
+                
+                # Calculate average price for display
+                if usage_info["instances"]:
+                    price_per_unit = estimated_cost / (usage_info["total_usage"] / 3600.0) if usage_info["total_usage"] > 0 else 0.0
+                
+            elif category == "network_egress":
+                # Network egress in bytes, convert to GB
+                gb_transferred = usage_info["total_usage"] / (1024 ** 3)
+                first_metric = self.config.gce_sku_categories[category][0]
+                price_per_unit = pricing_data.get(first_metric, 0.12)  # Default $0.12/GB
+                estimated_cost = gb_transferred * price_per_unit
+                
+            elif category == "disk_operations":
+                # Disk operations in bytes, convert to GB
+                gb_operations = usage_info["total_usage"] / (1024 ** 3)
+                first_metric = self.config.gce_sku_categories[category][0]
+                price_per_unit = pricing_data.get(first_metric, 0.0001)  # Default $0.0001/GB
+                estimated_cost = gb_operations * price_per_unit
+            
+            cost_metrics.append({
+                "sku_category": f"gce_{category}",
+                "cost": estimated_cost,
+                "usage_value": usage_info["total_usage"],
+                "price_per_unit": price_per_unit,
+                "instance_count": len(usage_info["instances"]),
+                "machine_types": list(usage_info["machine_types"]),
+                "labels": {
+                    "sku_type": f"gce_{category}",
+                    "service_type": "gce",
+                    "aggregation": "project_total",
+                },
+            })
+            
+            logger.info(
+                "Calculated GCE SKU cost",
+                category=category,
+                total_usage=usage_info["total_usage"],
+                instance_count=len(usage_info["instances"]),
+                cost=estimated_cost,
+                machine_types=list(usage_info["machine_types"])
             )
         
         return cost_metrics

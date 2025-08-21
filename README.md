@@ -2,9 +2,10 @@
 
 Cloud Run Job for calculating and publishing real-time cost metrics to Google Cloud Monitoring. This job provides near real-time cost visibility for Google Cloud services by reading resource consumption metrics, joining them with pricing data, and writing the results back to Cloud Monitoring as queryable custom metrics.
 
-## MVP Scope
+## Supported Services
 
-The initial version focuses exclusively on **Cloud Run** services, enabling users to monitor, visualize, and alert on estimated costs with minimal latency.
+- **Cloud Run**: Monitor costs for Cloud Run services and jobs
+- **Google Compute Engine (GCE)**: Track costs for GCE instances across zones
 
 ## Quick Start
 
@@ -24,6 +25,7 @@ gcloud config set project $PROJECT_ID
 
 # Enable required APIs
 gcloud services enable run.googleapis.com
+gcloud services enable compute.googleapis.com
 gcloud services enable monitoring.googleapis.com
 gcloud services enable cloudbilling.googleapis.com
 gcloud services enable cloudbuild.googleapis.com
@@ -53,8 +55,12 @@ gcloud auth application-default login
 
 4. **Run locally:**
 ```bash
-# Run the job
+# Run the job (all services)
 python -m src.cloud_cost_metrics.main
+
+# Run for specific service type
+SERVICE_TYPE=cloudrun python -m src.cloud_cost_metrics.main
+SERVICE_TYPE=gce python -m src.cloud_cost_metrics.main
 
 # Run with options
 python -m src.cloud_cost_metrics.main --dry-run  # Calculate without publishing

@@ -18,16 +18,34 @@ class MetricsPublisher:
         self.config = config
         self.client = monitoring_v3.MetricServiceClient()
         self.project_name = f"projects/{config.project_id}"
-        self._ensure_metric_descriptor()
+        self._ensure_metric_descriptors()
     
-    def _ensure_metric_descriptor(self) -> None:
-        """Create the custom metric descriptor if it doesn't exist."""
+    def _ensure_metric_descriptors(self) -> None:
+        """Create the custom metric descriptors for both Cloud Run and GCE if they don't exist."""
+        # Create Cloud Run metric descriptor
+        if self.config.service_type in ["cloudrun", "all"]:
+            self._create_metric_descriptor(
+                metric_type=f"{self.config.custom_metric_namespace}/{self.config.custom_metric_name}",
+                display_name="Cloud Run Estimated Cost",
+                description="Estimated cost for Cloud Run services for the collection window (e.g., 5-minute period)"
+            )
+        
+        # Create GCE metric descriptor
+        if self.config.service_type in ["gce", "all"]:
+            self._create_metric_descriptor(
+                metric_type=f"{self.config.gce_custom_metric_namespace}/{self.config.gce_custom_metric_name}",
+                display_name="GCE Estimated Cost",
+                description="Estimated cost for GCE instances for the collection window (e.g., 5-minute period)"
+            )
+    
+    def _create_metric_descriptor(self, metric_type: str, display_name: str, description: str) -> None:
+        """Create a custom metric descriptor if it doesn't exist."""
         descriptor = metric_pb2.MetricDescriptor()
-        descriptor.type = f"{self.config.custom_metric_namespace}/{self.config.custom_metric_name}"
+        descriptor.type = metric_type
         descriptor.metric_kind = metric_pb2.MetricDescriptor.MetricKind.GAUGE
         descriptor.value_type = metric_pb2.MetricDescriptor.ValueType.DOUBLE
-        descriptor.display_name = "Cloud Run Estimated Cost"
-        descriptor.description = "Estimated cost for Cloud Run services for the collection window (e.g., 5-minute period)"
+        descriptor.display_name = display_name
+        descriptor.description = description
         descriptor.unit = "USD"  # Cost for the specific time window, not hourly
         
         # Define labels for SKU-based cost aggregation
@@ -46,6 +64,11 @@ class MetricsPublisher:
                 key="resource_count",
                 value_type=label_pb2.LabelDescriptor.ValueType.INT64,
                 description="Number of resources contributing to this cost",
+            ),
+            label_pb2.LabelDescriptor(
+                key="service_type",
+                value_type=label_pb2.LabelDescriptor.ValueType.STRING,
+                description="Service type (cloudrun or gce)",
             ),
         ])
         
@@ -139,8 +162,12 @@ class MetricsPublisher:
         """
         series = monitoring_v3.TimeSeries()
         
-        # Set the metric type
-        series.metric.type = f"{self.config.custom_metric_namespace}/{self.config.custom_metric_name}"
+        # Set the metric type based on service type
+        service_type = metric.get("labels", {}).get("service_type", "cloudrun")
+        if service_type == "gce":
+            series.metric.type = f"{self.config.gce_custom_metric_namespace}/{self.config.gce_custom_metric_name}"
+        else:
+            series.metric.type = f"{self.config.custom_metric_namespace}/{self.config.custom_metric_name}"
         
         # Get labels from the metric
         labels = metric.get("labels", {})
@@ -148,6 +175,7 @@ class MetricsPublisher:
         # Set SKU-based labels
         series.metric.labels["sku_type"] = labels.get("sku_type", metric.get("sku_category", "unknown"))
         series.metric.labels["aggregation"] = labels.get("aggregation", "project_total")
+        series.metric.labels["service_type"] = labels.get("service_type", "cloudrun")
         series.metric.labels["resource_count"] = str(metric.get("resource_count", 0))
         
         # Set the resource type to global

@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, List, Dict
 
 
 def get_env(key: str, default: str = "") -> str:
@@ -57,6 +57,41 @@ class Config:
     # Custom metric namespace
     custom_metric_namespace: str = "custom.googleapis.com/cloudrun"
     custom_metric_name: str = "estimated_cost"
+    
+    # Service type configuration
+    service_type: str = field(default_factory=lambda: get_env("SERVICE_TYPE", "all"))  # "cloudrun", "gce", or "all"
+    
+    # GCE metrics to monitor
+    # Based on https://cloud.google.com/monitoring/api/metrics_gcp#gcp-compute
+    gce_metrics = [
+        "compute.googleapis.com/instance/uptime",  # VM uptime for billing
+        "compute.googleapis.com/instance/cpu/utilization",  # CPU utilization
+        "compute.googleapis.com/instance/network/sent_bytes_count",  # Network egress
+        "compute.googleapis.com/instance/disk/read_bytes_count",  # Disk reads
+        "compute.googleapis.com/instance/disk/write_bytes_count",  # Disk writes
+    ]
+    
+    # GCE SKU mapping for cost aggregation
+    gce_sku_categories = {
+        "compute_time": [
+            "compute.googleapis.com/instance/uptime",
+        ],
+        "network_egress": [
+            "compute.googleapis.com/instance/network/sent_bytes_count",
+        ],
+        "disk_operations": [
+            "compute.googleapis.com/instance/disk/read_bytes_count",
+            "compute.googleapis.com/instance/disk/write_bytes_count",
+        ],
+    }
+    
+    # GCE-specific configuration
+    gce_zones: List[str] = field(default_factory=lambda: get_env("GCE_ZONES", "").split(",") if get_env("GCE_ZONES") else [])
+    gce_instance_filters: Dict[str, str] = field(default_factory=dict)  # For filtering specific instances
+    
+    # GCE custom metric namespace
+    gce_custom_metric_namespace: str = "custom.googleapis.com/gce"
+    gce_custom_metric_name: str = "estimated_cost"
     
     def validate(self) -> None:
         """Validate required configuration."""
