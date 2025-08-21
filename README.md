@@ -83,7 +83,7 @@ gcloud run jobs deploy cloud-cost-metrics \
   --task-timeout 600 \
   --max-retries 1 \
   --parallelism 1 \
-  --set-env-vars GCP_PROJECT_ID=$PROJECT_ID
+  --set-env-vars GCP_PROJECT_ID=$PROJECT_ID,SERVICE_TYPE=all
 ```
 
 **Option 2: Manual Docker Build and Deploy**
@@ -107,7 +107,7 @@ gcloud run jobs deploy cloud-cost-metrics \
   --task-timeout 600 \
   --max-retries 1 \
   --parallelism 1 \
-  --set-env-vars GCP_PROJECT_ID=$PROJECT_ID
+  --set-env-vars GCP_PROJECT_ID=$PROJECT_ID,SERVICE_TYPE=all
 ```
 ### Set up Cloud Scheduler
 
@@ -139,6 +139,19 @@ gcloud run jobs execute cloud-cost-metrics --region us-central1
 gcloud run jobs executions list --job cloud-cost-metrics --region us-central1
 ```
 
+## Configuration
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GCP_PROJECT_ID` | (required) | Target Google Cloud Project |
+| `SERVICE_TYPE` | `all` | Services to monitor: `cloudrun`, `gce`, or `all` |
+| `BILLING_ACCOUNT_ID` | (optional) | For custom pricing lookup |
+| `METRICS_INTERVAL_MINUTES` | `5` | Metrics collection interval |
+| `GCE_ZONES` | (optional) | Comma-separated zones (e.g., `us-central1-a,us-east1-b`) |
+| `USE_TEST_TIMESTAMP` | `false` | Use fixed timestamp for testing |
+
 ## Architecture
 
 The solution consists of:
@@ -146,17 +159,30 @@ The solution consists of:
 - **Cloud Scheduler**: Triggers the job execution every 5 minutes
 - **Cloud Monitoring API**: Source for usage metrics and destination for cost metrics
 - **Cloud Billing API**: Source for pricing information via dynamic SKU discovery
+- **Compute Engine API**: Source for GCE instance configuration details
 
 ### Dynamic SKU Discovery
 
-The service automatically discovers Cloud Run SKUs from the Google Cloud Billing API instead of using hardcoded values:
+The service automatically discovers SKUs from the Google Cloud Billing API instead of using hardcoded values:
 
+#### Cloud Run SKUs
 - **Service Discovery**: Automatically finds the Cloud Run service ID in the billing catalog
 - **SKU Categorization**: Dynamically categorizes SKUs based on description patterns:
   - CPU/Memory: Keywords like "vcpu", "cpu", "compute"
   - Requests: Keywords like "request", "invocation"
   - Network Egress: Keywords like "network", "egress", "outbound"
   - Job Executions: Keywords like "job", "execution"
+
+#### GCE SKUs
+- **Service Discovery**: Automatically finds the Compute Engine service ID
+- **Machine-Type Aware**: Discovers pricing for specific machine types (n1, n2, e2, c2, etc.)
+- **SKU Categorization**:
+  - Compute Time: VM instance hours by machine type
+  - Network Egress: Internet egress traffic
+  - Disk Operations: Persistent disk read/write operations
+- **Fallback Pricing**: Uses default pricing when SKU discovery fails
+
+Both services:
 - **Pricing Retrieval**: Gets real-time pricing for discovered SKUs
 - **Future-Proof**: Automatically adapts to Google Cloud billing structure changes
 
@@ -164,12 +190,16 @@ The service automatically discovers Cloud Run SKUs from the Google Cloud Billing
 
 The service implements robust error handling with structured failure codes:
 
-- **SKU_DISCOVERY_FAILED**: No Cloud Run SKUs discovered (API/auth issues)
+- **SKU_DISCOVERY_FAILED**: No SKUs discovered (API/auth issues)
 - **SKU_DISCOVERY_INCOMPLETE**: Required metrics missing from discovery
 - **PRICING_RETRIEVAL_FAILED**: Cannot retrieve pricing for discovered SKUs
 - **SKU_DISCOVERY_SYSTEM_ERROR**: Unexpected system errors
 
-**Fail-Fast Design**: The job fails immediately with clear error messages when SKU discovery issues occur, ensuring problems are visible rather than masked by fallback behavior.
+**Resilience Features**:
+- Automatic retry with exponential backoff (via `tenacity`)
+- Fallback to default pricing for GCE when SKU discovery fails
+- Graceful handling of missing instances or metrics
+- Zero-value metrics published when no resources are found
 
 ### Why Cloud Run Job?
 
@@ -265,11 +295,33 @@ Job_Cost = Number_of_Executions × Price_Per_Execution
 - **Hourly extrapolation**: Multiply by 12 to estimate hourly cost
 - **Daily extrapolation**: Multiply by 288 to estimate daily cost
 
+## Published Metrics
+
+### Cloud Run Metrics
+**Namespace**: `custom.googleapis.com/cloudrun/estimated_cost`
+
+| SKU Type | Description | Unit |
+|----------|-------------|------|
+| `cpu_memory` | Combined CPU and memory costs | USD per interval |
+| `requests` | HTTP request handling costs | USD per interval |
+| `network_egress` | Outbound network traffic costs | USD per interval |
+| `job_executions` | Cloud Run Jobs execution costs | USD per interval |
+
+### GCE Metrics
+**Namespace**: `custom.googleapis.com/gce/estimated_cost`
+
+| SKU Type | Description | Unit |
+|----------|-------------|------|
+| `gce_compute_time` | VM instance runtime costs (machine-type aware) | USD per interval |
+| `gce_network_egress` | Network egress traffic costs | USD per interval |
+| `gce_disk_operations` | Persistent disk I/O costs | USD per interval |
+
 ### Aggregation and Labels
 
 #### Project-Level Aggregation
-The service aggregates costs by SKU category across all Cloud Run services in your project:
+The service aggregates costs by SKU category across all resources in your project:
 
+**Cloud Run**:
 ```
 Total_CPU_Memory_Cost = Sum of all billable_instance_time costs
 Total_Request_Cost = Sum of all request_count costs
@@ -277,13 +329,21 @@ Total_Network_Cost = Sum of all network egress costs
 Total_Job_Cost = Sum of all job execution costs
 ```
 
-#### Metric Labels
-Each cost metric includes these SKU-based aggregation labels:
-- `sku_type`: Cost category (cpu_memory, requests, network_egress, job_executions)
-- `aggregation`: Always "project_total" for current implementation
-- `resource_count`: Number of resources contributing to this cost
+**GCE**:
+```
+Total_Compute_Cost = Sum of all instance uptime costs (by machine type)
+Total_Network_Cost = Sum of all network egress costs
+Total_Disk_Cost = Sum of all disk I/O operation costs
+```
 
-**Note**: Individual service labels (service_name, revision_name, location) are not preserved in the current implementation as costs are aggregated by SKU category across all Cloud Run resources in the project.
+#### Metric Labels
+Each cost metric includes these aggregation labels:
+- `sku_type`: Cost category (e.g., `cpu_memory`, `gce_compute_time`)
+- `service_type`: Service being monitored (`cloudrun` or `gce`)
+- `aggregation`: Always "project_total" for current implementation
+- `resource_count`/`instance_count`: Number of resources contributing to cost
+
+**Note**: Individual resource labels (service_name, instance_id, zone) are not preserved in the current implementation as costs are aggregated by SKU category.
 
 ### Zero-Value Handling
 
@@ -327,12 +387,15 @@ When no Cloud Run services are active:
 - **Pricing Freshness**: Real-time from Billing API
 - **Usage Freshness**: Near real-time from Cloud Monitoring
 
-## Metrics
+## Monitoring and Dashboards
 
 The service creates custom metrics in Cloud Monitoring:
-- Metric Type: `custom.googleapis.com/cloudrun/estimated_cost`
+
+**Cloud Run**: `custom.googleapis.com/cloudrun/estimated_cost`
+**GCE**: `custom.googleapis.com/gce/estimated_cost`
+
 - Unit: USD (cost for the specific time window, e.g., 5-minute period)
-- Labels: SKU-based aggregation labels (sku_type, aggregation, resource_count)
+- Labels: SKU-based aggregation labels (sku_type, service_type, aggregation, resource_count)
 
 ## Finding and Using the Metrics
 
@@ -342,92 +405,123 @@ Navigate to Cloud Monitoring Metrics Explorer in the Google Cloud Console:
 
 Visit: https://console.cloud.google.com/monitoring/metrics-explorer
 
-Or verify the metric exists using Python:
+Or verify the metrics exist using Python:
 ```python
 from google.cloud import monitoring_v3
 client = monitoring_v3.MetricServiceClient()
 project_name = f"projects/{PROJECT_ID}"
 
-# List custom metric descriptors
+# List all cost metric descriptors
 for descriptor in client.list_metric_descriptors(
     request={"name": project_name, 
-             "filter": 'metric.type:"custom.googleapis.com/cloudrun/estimated_cost"'}
+             "filter": 'metric.type = starts_with("custom.googleapis.com/") AND metric.type : "estimated_cost"'}
 ):
     print(f"Metric: {descriptor.type}")
     print(f"Labels: {[label.key for label in descriptor.labels]}")
 ```
 
+#### For Cloud Run:
 1. Click "Select a metric"
 2. Choose "Custom" → "Cloudrun" → "Estimated cost"
 3. Apply filters using available labels (sku_type, aggregation, resource_count)
-4. Visualize costs over time with various aggregations by SKU type
+
+#### For GCE:
+1. Click "Select a metric"
+2. Choose "Custom" → "Gce" → "Estimated cost"
+3. Apply filters using available labels (sku_type, aggregation, instance_count)
 
 ### 2. Create Dashboards
 
 Example PromQL queries for a dashboard:
 
-#### Current Cost Metrics
+#### Cloud Run Cost Metrics
 ```promql
-# Sum costs by SKU type
+# Sum Cloud Run costs by SKU type
 sum by (sku_type) (
   {"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}
 )
 
-# Average cost over 5 minutes by SKU type
+# Cloud Run hourly cost projection
+sum({"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}) * 12
+```
+
+#### GCE Cost Metrics
+```promql
+# Sum GCE costs by SKU type
 sum by (sku_type) (
-  avg_over_time({"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}[${__interval}])
+  {"__name__"="custom.googleapis.com/gce/estimated_cost","monitored_resource"="global"}
 )
 
-# Total cost across all SKU types
+# GCE daily cost projection
+sum({"__name__"="custom.googleapis.com/gce/estimated_cost","monitored_resource"="global"}) * 288
+
+```
+
+#### Combined Cost Metrics
+```promql
+# Total cost across all services (Cloud Run + GCE)
 sum(
   {"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}
+) + 
+sum(
+  {"__name__"="custom.googleapis.com/gce/estimated_cost","monitored_resource"="global"}
 )
 
-# Show costs by SKU type with resource count
-{"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}
+# Cloud Run total cost
+sum({"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"})
+
+# GCE total cost  
+sum({"__name__"="custom.googleapis.com/gce/estimated_cost","monitored_resource"="global"})
 ```
 
 #### Cumulative Cost Tracking
 ```promql
-# Cumulative cost over time (monotonically increasing)
+# Cumulative Cloud Run costs over 24h
 sum(
   increase(
     {"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}[24h]
   )
 )
 
-# Cumulative cost by SKU type (monotonically increasing)
-sum by (sku_type) (
+# Cumulative GCE costs over 24h
+sum(
   increase(
-    {"__name__"="custom.googleapis.com/cloudrun/estimated_cost","monitored_resource"="global"}[24h]
+    {"__name__"="custom.googleapis.com/gce/estimated_cost","monitored_resource"="global"}[24h]
   )
 )
 ```
 
 **Cumulative Cost Query Explanation:**
 - **`increase(...[24h])`**: Calculates the total cost increase over the past 24 hours at each point in time
-- **Monotonically increasing**: The line always goes up, showing cumulative spending over time
 - **Time window**: Change `[24h]` to `[1h]`, `[7d]`, etc. for different accumulation periods
 - **Values**: Shows actual USD amounts (e.g., 0.0000004 = $0.0000004 = about 0.04 cents)
-- **Use case**: Perfect for tracking total Cloud Run spending trends and budget monitoring
+- **Use case**: Perfect for tracking total spending trends and budget monitoring
 
 The cumulative queries are ideal for:
 - **Budget tracking**: See total spending over time
 - **Trend analysis**: Identify spending patterns and growth
 - **Cost alerts**: Set up alerts when cumulative costs exceed thresholds
-- **Financial reporting**: Generate spending reports with monotonic cost lines
+- **Financial reporting**: Generate spending reports
+- **Service comparison**: Compare costs between Cloud Run and GCE
 
 ### 3. Set Up Alerts
 
-Create cost alerts using the custom metric:
+Create cost alerts using the custom metrics:
 
 ```bash
-# Example: Alert when any service exceeds $10/hour
+# Alert when Cloud Run costs exceed $10/hour
 gcloud alpha monitoring policies create \
   --notification-channels=CHANNEL_ID \
   --display-name="High Cloud Run Cost Alert" \
   --condition="custom.googleapis.com/cloudrun/estimated_cost > 10" \
-  --condition-display-name="Cost exceeds $10/hour"
+  --condition-display-name="Cloud Run cost exceeds $10/hour"
+
+# Alert when GCE costs exceed $50/hour
+gcloud alpha monitoring policies create \
+  --notification-channels=CHANNEL_ID \
+  --display-name="High GCE Cost Alert" \
+  --condition="custom.googleapis.com/gce/estimated_cost > 50" \
+  --condition-display-name="GCE cost exceeds $50/hour"
 ```
 
 ### 4. Query via API
@@ -486,7 +580,7 @@ The cost metrics use SKU-based aggregation labels:
 
 #### SKU Discovery Failures
 
-**Error: `SKU_DISCOVERY_FAILED: No Cloud Run SKUs were discovered`**
+**Error: `SKU_DISCOVERY_FAILED: No SKUs were discovered`**
 
 **Possible Causes:**
 - Cloud Billing API not enabled
@@ -517,7 +611,8 @@ gcloud billing accounts list
 
 **Solutions:**
 - Check the logs for which specific metrics are missing
-- Verify that Cloud Run services are running in your project
+- Verify that services are running in your project
+- For GCE: The service falls back to default pricing automatically
 - Contact support if Google Cloud has changed their SKU structure
 
 **Error: `PRICING_RETRIEVAL_FAILED: Could not retrieve pricing for metrics`**
@@ -559,6 +654,11 @@ gcloud projects add-iam-policy-binding $PROJECT_ID \
 gcloud projects add-iam-policy-binding $PROJECT_ID \
   --member="serviceAccount:SERVICE_ACCOUNT_EMAIL" \
   --role="roles/run.viewer"
+
+# For Compute Engine (read instance configurations)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member="serviceAccount:SERVICE_ACCOUNT_EMAIL" \
+  --role="roles/compute.viewer"
 ```
 
 #### Debugging Steps
@@ -591,8 +691,17 @@ except Exception as e:
 # Test Cloud Billing API access
 gcloud billing services list --billing-account=BILLING_ACCOUNT_ID
 
-# Test Cloud Monitoring API access
+# Test Cloud Monitoring API access for Cloud Run
 gcloud monitoring metrics list --filter="metric.type:run.googleapis.com"
+
+# Test Cloud Monitoring API access for GCE
+gcloud monitoring metrics list --filter="metric.type:compute.googleapis.com/instance"
+
+# List GCE instances
+gcloud compute instances list
+
+# Check custom metrics
+gcloud monitoring metrics-descriptors list --filter="metric.type:custom.googleapis.com" | grep estimated_cost
 ```
 
 ## License
