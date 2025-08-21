@@ -1,6 +1,6 @@
-# Cloud Cost Metrics Job
+# Google Cloud Cost Metrics
 
-Cloud Run Job for calculating and publishing real-time cost metrics to Google Cloud Monitoring. This job provides near real-time cost visibility for Google Cloud services by reading resource consumption metrics, joining them with pricing data, and writing the results back to Cloud Monitoring as queryable custom metrics.
+This application calculates and publishes real-time cost metrics to Google Cloud Monitoring. It provides near real-time cost visibility for Google Cloud services by reading resource consumption metrics, joining them with pricing data, and writing the results back to Cloud Monitoring as queryable custom metrics. These metrics offer cost estimations, which are valuable for monitoring and alerting on spending. For official and precise cost data, please refer to your billing reports.
 
 ## Supported Services
 
