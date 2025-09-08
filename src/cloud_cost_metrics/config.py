@@ -67,8 +67,6 @@ class Config:
         "compute.googleapis.com/instance/uptime",  # VM uptime for billing
         "compute.googleapis.com/instance/cpu/utilization",  # CPU utilization
         "compute.googleapis.com/instance/network/sent_bytes_count",  # Network egress
-        "compute.googleapis.com/instance/disk/read_bytes_count",  # Disk reads
-        "compute.googleapis.com/instance/disk/write_bytes_count",  # Disk writes
     ]
     
     # GCE SKU mapping for cost aggregation
@@ -79,10 +77,6 @@ class Config:
         "network_egress": [
             "compute.googleapis.com/instance/network/sent_bytes_count",
         ],
-        "disk_operations": [
-            "compute.googleapis.com/instance/disk/read_bytes_count",
-            "compute.googleapis.com/instance/disk/write_bytes_count",
-        ],
     }
     
     # GCE-specific configuration
@@ -92,6 +86,11 @@ class Config:
     # GCE custom metric namespace
     gce_custom_metric_namespace: str = "custom.googleapis.com/gce"
     gce_custom_metric_name: str = "estimated_cost"
+
+    # Default GCE pricing (fallback when SKU discovery fails)
+    DEFAULT_GCE_COMPUTE_PRICE_PER_HOUR: float = 0.04
+    DEFAULT_GCE_PREEMPTIBLE_COMPUTE_PRICE_PER_HOUR: float = 0.01
+    DEFAULT_GCE_EGRESS_PRICE_PER_GB: float = 0.12
     
     def validate(self) -> None:
         """Validate required configuration."""

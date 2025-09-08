@@ -377,6 +377,7 @@ class CostCalculator:
             instance_id = usage.get("instance_id", "unknown")
             machine_type = usage.get("machine_type", "unknown")
             zone = usage.get("zone", "unknown")
+            is_preemptible = usage.get("is_preemptible", False)
             
             # Find which SKU category this metric belongs to
             for category, metrics in self.config.gce_sku_categories.items():
@@ -389,6 +390,7 @@ class CostCalculator:
                             "usage": 0.0,
                             "machine_type": machine_type,
                             "zone": zone,
+                            "is_preemptible": is_preemptible,
                         }
                     sku_usage[category]["instances"][instance_id]["usage"] += value
                     sku_usage[category]["machine_types"].add(machine_type)
@@ -400,20 +402,33 @@ class CostCalculator:
             price_per_unit = 0.0
             estimated_cost = 0.0
             
+            # TODO: Implement sustained use discounts. GCP offers automatic sustained use discounts
+            # for instances that run for a significant portion of the month. This can be up to 30%
+            # and should be factored in for more accurate cost estimation.
             if category == "compute_time":
                 # For compute time, we need machine-type specific pricing
                 for instance_id, instance_info in usage_info["instances"].items():
                     machine_type = instance_info["machine_type"]
                     zone = instance_info["zone"]
+                    is_preemptible = instance_info["is_preemptible"]
                     
                     # Get machine-type specific price
                     machine_price = self.gce_pricing_service.get_machine_type_price(
-                        machine_type, zone
+                        machine_type, zone, is_preemptible
                     )
                     if machine_price is None:
                         # Fall back to generic pricing
-                        first_metric = self.config.gce_sku_categories[category][0]
-                        machine_price = pricing_data.get(first_metric, 0.04)  # Default $0.04/hour
+                        if is_preemptible:
+                            machine_price = self.config.DEFAULT_GCE_PREEMPTIBLE_COMPUTE_PRICE_PER_HOUR
+                        else:
+                            machine_price = self.config.DEFAULT_GCE_COMPUTE_PRICE_PER_HOUR
+                        logger.warning(
+                            "GCE machine type pricing not found, using default fallback price.",
+                            machine_type=machine_type,
+                            zone=zone,
+                            is_preemptible=is_preemptible,
+                            fallback_price=machine_price
+                        )
                     
                     # Uptime is in seconds, convert to hours
                     hours = instance_info["usage"] / 3600.0
@@ -422,21 +437,29 @@ class CostCalculator:
                 # Calculate average price for display
                 if usage_info["instances"]:
                     price_per_unit = estimated_cost / (usage_info["total_usage"] / 3600.0) if usage_info["total_usage"] > 0 else 0.0
-                
+            
+            # TODO: Implement tiered pricing for network egress. GCP has different pricing tiers
+            # based on the amount of data transferred. The current implementation uses a single
+            # flat rate.
             elif category == "network_egress":
                 # Network egress in bytes, convert to GB
                 gb_transferred = usage_info["total_usage"] / (1024 ** 3)
-                first_metric = self.config.gce_sku_categories[category][0]
-                price_per_unit = pricing_data.get(first_metric, 0.12)  # Default $0.12/GB
+                price_per_unit = pricing_data.get(self.config.gce_sku_categories[category][0], self.config.DEFAULT_GCE_EGRESS_PRICE_PER_GB)
                 estimated_cost = gb_transferred * price_per_unit
-                
-            elif category == "disk_operations":
-                # Disk operations in bytes, convert to GB
-                gb_operations = usage_info["total_usage"] / (1024 ** 3)
-                first_metric = self.config.gce_sku_categories[category][0]
-                price_per_unit = pricing_data.get(first_metric, 0.0001)  # Default $0.0001/GB
-                estimated_cost = gb_operations * price_per_unit
             
+            # NOTE: The disk I/O cost calculation has been removed because the pricing model was incorrect.
+            # GCP charges for persistent disk based on provisioned storage (GB-months) and type,
+            # not directly for I/O operations on most disk types. A correct implementation would need to:
+            # 1. Get the provisioned disk size and type for each VM.
+            # 2. Calculate the cost based on the pricing for that disk type.
+            # This requires a different approach, likely involving the GCE API to get disk configurations.
+
+            # TODO: Add other missing cost components for a more complete picture:
+            #   - Persistent disk provisioned space and snapshots
+            #   - GPU costs
+            #   - Static IP address costs
+            #   - Cloud Storage costs
+
             cost_metrics.append({
                 "sku_category": f"gce_{category}",
                 "cost": estimated_cost,

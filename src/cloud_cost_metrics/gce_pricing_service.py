@@ -91,10 +91,10 @@ class GCEPricingService:
             Map of metric type to default price per unit
         """
         default_prices = {
-            "compute.googleapis.com/instance/uptime": 0.04,  # Default $0.04/hour for compute
-            "compute.googleapis.com/instance/network/sent_bytes_count": 0.12,  # Default $0.12/GB for egress
-            "compute.googleapis.com/instance/disk/read_bytes_count": 0.0001,  # Default $0.0001/GB for disk I/O
-            "compute.googleapis.com/instance/disk/write_bytes_count": 0.0001,  # Default $0.0001/GB for disk I/O
+            "compute.googleapis.com/instance/uptime": self.config.DEFAULT_GCE_COMPUTE_PRICE_PER_HOUR,
+            "compute.googleapis.com/instance/network/sent_bytes_count": self.config.DEFAULT_GCE_EGRESS_PRICE_PER_GB,
+            "compute.googleapis.com/instance/disk/read_bytes_count": self.config.DEFAULT_GCE_DISK_IO_PRICE_PER_GB,
+            "compute.googleapis.com/instance/disk/write_bytes_count": self.config.DEFAULT_GCE_DISK_IO_PRICE_PER_GB,
         }
         
         logger.info(
@@ -104,18 +104,19 @@ class GCEPricingService:
         
         return default_prices
     
-    def get_machine_type_price(self, machine_type: str, zone: str) -> Optional[float]:
+    def get_machine_type_price(self, machine_type: str, zone: str, is_preemptible: bool = False) -> Optional[float]:
         """
         Get the hourly price for a specific machine type in a zone.
         
         Args:
             machine_type: The machine type (e.g., "n1-standard-1", "e2-medium")
             zone: The zone (e.g., "us-central1-a")
+            is_preemptible: Whether the instance is preemptible (Spot VM)
             
         Returns:
             Hourly price or None if not found
         """
-        cache_key = f"{machine_type}:{zone}"
+        cache_key = f"{machine_type}:{zone}:{'preemptible' if is_preemptible else 'on-demand'}"
         if cache_key in self._machine_type_prices:
             return self._machine_type_prices[cache_key]
         
@@ -138,12 +139,14 @@ class GCEPricingService:
             
             for sku in skus:
                 description = sku.description.lower()
-                # Look for machine type and region in description
-                if (machine_type.lower() in description and 
-                    region.lower() in description and
-                    "preemptible" not in description and  # Exclude preemptible SKUs
-                    "commitment" not in description):  # Exclude commitment SKUs
-                    
+                
+                # Check for machine type, region, and preemptible status
+                is_matching_machine_type = machine_type.lower() in description
+                is_matching_region = region.lower() in description
+                is_matching_preemptible = ("preemptible" in description) == is_preemptible
+                is_commitment = "commitment" in description
+                
+                if is_matching_machine_type and is_matching_region and is_matching_preemptible and not is_commitment:
                     # Get pricing
                     price = self._extract_sku_price(sku)
                     if price is not None:
@@ -152,6 +155,7 @@ class GCEPricingService:
                             "Found machine type pricing",
                             machine_type=machine_type,
                             zone=zone,
+                            is_preemptible=is_preemptible,
                             price=price
                         )
                         return price
@@ -159,7 +163,8 @@ class GCEPricingService:
             logger.warning(
                 "Machine type pricing not found",
                 machine_type=machine_type,
-                zone=zone
+                zone=zone,
+                is_preemptible=is_preemptible
             )
             return None
             
@@ -168,6 +173,7 @@ class GCEPricingService:
                 "Failed to get machine type pricing",
                 machine_type=machine_type,
                 zone=zone,
+                is_preemptible=is_preemptible,
                 error=str(e)
             )
             return None
@@ -303,12 +309,7 @@ class GCEPricingService:
                     )
                 else:
                     # Set default prices for GCE metrics
-                    default_prices = {
-                        "compute.googleapis.com/instance/uptime": 0.04,  # Default hourly rate
-                        "compute.googleapis.com/instance/network/sent_bytes_count": 0.12,  # Per GB
-                        "compute.googleapis.com/instance/disk/read_bytes_count": 0.0001,  # Per GB
-                        "compute.googleapis.com/instance/disk/write_bytes_count": 0.0001,  # Per GB
-                    }
+                    default_prices = self._get_default_pricing()
                     if metric_type in default_prices:
                         pricing[metric_type] = default_prices[metric_type]
                         logger.warning(

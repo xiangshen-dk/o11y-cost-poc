@@ -83,23 +83,17 @@ class GCEMetricsCollector:
             }
         )
         
-        # Different aggregation based on metric type
-        if "uptime" in metric_type:
-            # For uptime, use ALIGN_MEAN to get average uptime
-            aggregation = monitoring_v3.Aggregation(
-                {
-                    "alignment_period": {"seconds": 300},  # 5 minutes
-                    "per_series_aligner": monitoring_v3.Aggregation.Aligner.ALIGN_MEAN,
-                }
-            )
-        else:
-            # For other metrics, use ALIGN_RATE for throughput
-            aggregation = monitoring_v3.Aggregation(
-                {
-                    "alignment_period": {"seconds": 300},  # 5 minutes
-                    "per_series_aligner": monitoring_v3.Aggregation.Aligner.ALIGN_RATE,
-                }
-            )
+        # NOTE: All GCE metrics currently being collected are CUMULATIVE metrics.
+        # For CUMULATIVE metrics, ALIGN_DELTA is used to calculate the total usage
+        # during the alignment period. This is the most accurate way to measure
+        # usage for cost calculation. If GAUGE metrics are added in the future,
+        # a different aligner (e.g., ALIGN_MEAN) may be needed for those metrics.
+        aggregation = monitoring_v3.Aggregation(
+            {
+                "alignment_period": {"seconds": self.config.metrics_interval_minutes * 60},
+                "per_series_aligner": monitoring_v3.Aggregation.Aligner.ALIGN_DELTA,
+            }
+        )
         
         # Build filter with optional zone filtering
         filter_str = f'metric.type="{metric_type}"'
@@ -129,20 +123,19 @@ class GCEMetricsCollector:
             if time_series.metric:
                 metric_labels = dict(time_series.metric.labels)
             
-            # Process each data point
-            for point in time_series.points:
-                metrics.append({
-                    "metric_type": metric_type,
-                    "value": self._get_point_value(point),
-                    "timestamp": point.interval.end_time,
-                    "instance_id": resource_labels.get("instance_id", "unknown"),
-                    "zone": resource_labels.get("zone", "unknown"),
-                    "machine_type": self._extract_machine_type(resource_labels),
-                    "labels": {
-                        **resource_labels,
-                        **metric_labels,
-                    },
-                })
+            metric_value = self._get_point_value(time_series.points[0]) if time_series.points else 0.0
+
+            metrics.append({
+                "metric_type": metric_type,
+                "value": metric_value,
+                "instance_id": resource_labels.get("instance_id", "unknown"),
+                "zone": resource_labels.get("zone", "unknown"),
+                "machine_type": self._extract_machine_type(resource_labels),
+                "labels": {
+                    **resource_labels,
+                    **metric_labels,
+                },
+            })
         
         return metrics
     
