@@ -6,25 +6,32 @@ from google.cloud import billing_v1
 from src.cloud_cost_metrics.config import Config
 from src.cloud_cost_metrics.gce_pricing_service import GCEPricingService
 
+# Sample GPU prices for testing
+SAMPLE_GPU_PRICES = {
+    "nvidia-tesla-t4": {"on_demand": 0.35, "preemptible": 0.11},
+    "nvidia-tesla-v100": {"on_demand": 2.48, "preemptible": 0.74},
+}
+
 
 @pytest.fixture
 def config():
     """Create test configuration."""
-    config = Mock(spec=Config)
-    config.project_id = "test-project"
-    config.billing_account_id = None
-    config.gce_sku_categories = {
+    cfg = Config(project_id="test-project")
+    cfg.DEFAULT_GPU_PRICES_PER_HOUR = SAMPLE_GPU_PRICES
+    cfg.gce_sku_categories = {
         "compute_time": ["compute.googleapis.com/instance/uptime"],
         "network_egress": ["compute.googleapis.com/instance/network/sent_bytes_count"],
     }
-    return config
+    return cfg
 
 
 @pytest.fixture
 def pricing_service(config):
     """Create GCE pricing service instance."""
     with patch("src.cloud_cost_metrics.gce_pricing_service.billing_v1.CloudCatalogClient"):
-        return GCEPricingService(config)
+        service = GCEPricingService(config)
+        service.client = MagicMock()
+        return service
 
 
 def test_init(pricing_service, config):
@@ -196,3 +203,89 @@ def test_get_gce_pricing_with_defaults(pricing_service):
     # Should raise an error when no SKUs are discovered
     with pytest.raises(RuntimeError, match="SKU_DISCOVERY_FAILED"):
         pricing = pricing_service.get_gce_pricing()
+
+
+def test_normalize_gpu_type(pricing_service):
+    """Test normalization of GPU type strings."""
+    assert pricing_service.normalize_gpu_type("nvidia-tesla-t4") == "nvidia-tesla-t4"
+    assert pricing_service.normalize_gpu_type("t4") == "nvidia-tesla-t4"
+    assert pricing_service.normalize_gpu_type("NVIDIA Tesla V100") == "nvidia-tesla-v100"
+    assert pricing_service.normalize_gpu_type("v100") == "nvidia-tesla-v100"
+    assert pricing_service.normalize_gpu_type("unknown-gpu") == "unknown-gpu"
+
+
+def test_get_gpu_price_from_defaults(pricing_service):
+    """Test getting GPU price from default configuration."""
+    # On-demand price
+    price = pricing_service.get_gpu_price("nvidia-tesla-t4", "us-central1-a", is_preemptible=False, count=2)
+    assert price == 0.35 * 2
+
+    # Preemptible price
+    price = pricing_service.get_gpu_price("v100", "us-east1-b", is_preemptible=True, count=1)
+    assert price == 0.74 * 1
+
+
+def test_get_gpu_price_unknown_gpu(pricing_service):
+    """Test getting price for an unknown GPU type."""
+    price = pricing_service.get_gpu_price("unknown-gpu", "us-central1-a")
+    assert price is None
+
+
+def test_get_gpu_price_from_sku(pricing_service):
+    """Test getting GPU price from a mocked SKU discovery."""
+    # Mock the _discover_compute_service_id method
+    pricing_service._discover_compute_service_id = MagicMock(return_value="mock-service-id")
+    
+    # Mock the list_skus response
+    mock_sku = MagicMock()
+    mock_sku.description = "Nvidia Tesla T4 GPU running in Americas"
+    mock_sku.pricing_info = [
+        MagicMock(
+            pricing_expression=MagicMock(
+                tiered_rates=[MagicMock(unit_price=MagicMock(units=0, nanos=350000000))]
+            )
+        )
+    ]
+    pricing_service.client.list_skus.return_value = [mock_sku]
+
+    # Test on-demand SKU
+    price = pricing_service.get_gpu_price("t4", "us-central1-a", is_preemptible=False, count=1)
+    assert price == 0.35
+
+    # Test preemptible SKU (should not match)
+    mock_sku.description = "Preemptible Nvidia Tesla T4 GPU running in Americas"
+    price = pricing_service.get_gpu_price("t4", "us-central1-a", is_preemptible=False, count=1)
+    # This should now fall back to defaults because "preemptible" doesn't match `is_preemptible=False`
+    assert price == 0.35
+
+
+def test_gpu_price_caching(pricing_service):
+    """Test that GPU prices are cached."""
+    # Mock the SKU discovery to control when it's called
+    pricing_service._discover_compute_service_id = MagicMock(return_value="mock-service-id")
+    mock_sku = MagicMock()
+    mock_sku.description = "Nvidia Tesla V100 GPU running in Americas"
+    mock_sku.pricing_info = [
+        MagicMock(
+            pricing_expression=MagicMock(
+                tiered_rates=[MagicMock(unit_price=MagicMock(units=2, nanos=480000000))]
+            )
+        )
+    ]
+    pricing_service.client.list_skus.return_value = [mock_sku]
+
+    # First call - should call the API
+    price1 = pricing_service.get_gpu_price("v100", "us-central1-a", count=1)
+    assert price1 == 2.48
+    pricing_service.client.list_skus.assert_called_once()
+
+    # Second call - should use cache
+    price2 = pricing_service.get_gpu_price("v100", "us-central1-a", count=1)
+    assert price2 == 2.48
+    # Assert that list_skus was not called again
+    pricing_service.client.list_skus.assert_called_once()
+
+    # Test with a different count - should still use cache for per-GPU price
+    price3 = pricing_service.get_gpu_price("v100", "us-central1-a", count=4)
+    assert price3 == 2.48 * 4
+    pricing_service.client.list_skus.assert_called_once()

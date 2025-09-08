@@ -377,7 +377,7 @@ When no Cloud Run services are active:
 - ❌ Free tier allowances
 - ❌ Sustained use discounts
 - ❌ Committed use discounts
-- ❌ Enterprise agreement pricing (coming soon)
+- ❌ Enterprise agreement pricing
 - ❌ Network ingress (typically free)
 - ❌ Storage costs (Cloud Run doesn't persist data)
 

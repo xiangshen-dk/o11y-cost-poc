@@ -93,8 +93,8 @@ class GCEPricingService:
         default_prices = {
             "compute.googleapis.com/instance/uptime": self.config.DEFAULT_GCE_COMPUTE_PRICE_PER_HOUR,
             "compute.googleapis.com/instance/network/sent_bytes_count": self.config.DEFAULT_GCE_EGRESS_PRICE_PER_GB,
-            "compute.googleapis.com/instance/disk/read_bytes_count": self.config.DEFAULT_GCE_DISK_IO_PRICE_PER_GB,
-            "compute.googleapis.com/instance/disk/write_bytes_count": self.config.DEFAULT_GCE_DISK_IO_PRICE_PER_GB,
+            # Note: Disk I/O metrics removed as they don't directly map to billing
+            # Disk costs are based on provisioned storage, not I/O operations
         }
         
         logger.info(
@@ -103,6 +103,145 @@ class GCEPricingService:
         )
         
         return default_prices
+    
+    def normalize_gpu_type(self, accelerator_type: str) -> str:
+        """
+        Normalize GPU type string for consistent matching.
+        
+        Args:
+            accelerator_type: Raw accelerator type from metrics
+            
+        Returns:
+            Normalized GPU type string
+        """
+        # Convert to lowercase for matching
+        normalized = accelerator_type.lower()
+        
+        # Map common variations to standard names
+        gpu_mappings = {
+            "t4": "nvidia-tesla-t4",
+            "tesla-t4": "nvidia-tesla-t4",
+            "v100": "nvidia-tesla-v100",
+            "tesla-v100": "nvidia-tesla-v100",
+            "a100-80gb": "nvidia-tesla-a100-80gb",
+            "tesla-a100-80gb": "nvidia-tesla-a100-80gb",
+            "a100": "nvidia-tesla-a100",
+            "tesla-a100": "nvidia-tesla-a100",
+            "k80": "nvidia-tesla-k80",
+            "tesla-k80": "nvidia-tesla-k80",
+            "p4": "nvidia-tesla-p4",
+            "tesla-p4": "nvidia-tesla-p4",
+            "p100": "nvidia-tesla-p100",
+            "tesla-p100": "nvidia-tesla-p100",
+            "l4": "nvidia-l4",
+        }
+        
+        # Check each mapping
+        for pattern, standard_name in gpu_mappings.items():
+            if pattern in normalized:
+                return standard_name
+        
+        # If no mapping found, return the original (lowercased)
+        return normalized
+    
+    def get_gpu_price(self, gpu_type: str, zone: str, is_preemptible: bool = False, count: int = 1) -> Optional[float]:
+        """
+        Get the hourly price for GPU accelerators.
+        
+        Args:
+            gpu_type: The GPU type (e.g., "nvidia-tesla-t4", "nvidia-tesla-v100")
+            zone: The zone (e.g., "us-central1-a")
+            is_preemptible: Whether the instance is preemptible (Spot VM)
+            count: Number of GPUs
+            
+        Returns:
+            Total hourly price for all GPUs or None if not found
+        """
+        # Normalize the GPU type
+        normalized_gpu = self.normalize_gpu_type(gpu_type)
+        
+        # Check cache first
+        cache_key = f"gpu:{normalized_gpu}:{zone}:{'preemptible' if is_preemptible else 'on-demand'}"
+        if cache_key in self._machine_type_prices:
+            return self._machine_type_prices[cache_key] * count
+        
+        try:
+            # Extract region from zone
+            region = "-".join(zone.split("-")[:-1])
+            
+            # Try to discover GPU SKU from billing API
+            compute_service_id = self._discover_compute_service_id()
+            if compute_service_id:
+                parent = f"services/{compute_service_id}"
+                skus = self.client.list_skus(parent=parent)
+                
+                for sku in skus:
+                    description = sku.description.lower()
+                    
+                    # Check for GPU-related SKUs
+                    is_gpu_sku = any(gpu_term in description for gpu_term in ["gpu", "accelerator", "nvidia"])
+                    if not is_gpu_sku:
+                        continue
+                    
+                    # Check for specific GPU type
+                    gpu_search_terms = [
+                        normalized_gpu.replace("nvidia-", ""),
+                        normalized_gpu.replace("nvidia-tesla-", ""),
+                        normalized_gpu
+                    ]
+                    
+                    is_matching_gpu = any(term in description for term in gpu_search_terms)
+                    is_matching_region = region.lower() in description
+                    is_matching_preemptible = ("preemptible" in description or "spot" in description) == is_preemptible
+                    is_commitment = "commitment" in description
+                    
+                    if is_matching_gpu and is_matching_region and is_matching_preemptible and not is_commitment:
+                        price = self._extract_sku_price(sku)
+                        if price is not None:
+                            self._machine_type_prices[cache_key] = price
+                            logger.info(
+                                "Found GPU pricing from SKU",
+                                gpu_type=normalized_gpu,
+                                zone=zone,
+                                is_preemptible=is_preemptible,
+                                price_per_gpu=price,
+                                total_price=price * count
+                            )
+                            return price * count
+        
+        except Exception as e:
+            logger.warning(
+                "Failed to get GPU pricing from SKU, using defaults",
+                gpu_type=normalized_gpu,
+                error=str(e)
+            )
+        
+        # Fall back to default pricing
+        if normalized_gpu in self.config.DEFAULT_GPU_PRICES_PER_HOUR:
+            price_type = "preemptible" if is_preemptible else "on_demand"
+            price_per_gpu = self.config.DEFAULT_GPU_PRICES_PER_HOUR[normalized_gpu][price_type]
+            total_price = price_per_gpu * count
+            
+            logger.warning(
+                "Using default GPU pricing",
+                gpu_type=normalized_gpu,
+                zone=zone,
+                is_preemptible=is_preemptible,
+                price_per_gpu=price_per_gpu,
+                count=count,
+                total_price=total_price
+            )
+            
+            # Cache the default price
+            self._machine_type_prices[cache_key] = price_per_gpu
+            return total_price
+        
+        logger.error(
+            "GPU type not found in default pricing",
+            gpu_type=gpu_type,
+            normalized_gpu=normalized_gpu
+        )
+        return None
     
     def get_machine_type_price(self, machine_type: str, zone: str, is_preemptible: bool = False) -> Optional[float]:
         """

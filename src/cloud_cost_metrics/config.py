@@ -92,6 +92,19 @@ class Config:
     DEFAULT_GCE_PREEMPTIBLE_COMPUTE_PRICE_PER_HOUR: float = 0.01
     DEFAULT_GCE_EGRESS_PRICE_PER_GB: float = 0.12
     
+    # Default GPU pricing per hour (fallback when SKU discovery fails)
+    # Prices are approximate and may vary by region
+    DEFAULT_GPU_PRICES_PER_HOUR: Dict[str, Dict[str, float]] = field(default_factory=lambda: {
+        "nvidia-tesla-t4": {"on_demand": 0.35, "preemptible": 0.11},
+        "nvidia-tesla-v100": {"on_demand": 2.48, "preemptible": 0.74},
+        "nvidia-tesla-a100": {"on_demand": 3.67, "preemptible": 1.10},
+        "nvidia-tesla-a100-80gb": {"on_demand": 5.00, "preemptible": 1.50},
+        "nvidia-tesla-k80": {"on_demand": 0.45, "preemptible": 0.135},
+        "nvidia-tesla-p4": {"on_demand": 0.60, "preemptible": 0.18},
+        "nvidia-tesla-p100": {"on_demand": 1.46, "preemptible": 0.43},
+        "nvidia-l4": {"on_demand": 0.65, "preemptible": 0.20},
+    })
+    
     def validate(self) -> None:
         """Validate required configuration."""
         if not self.project_id:

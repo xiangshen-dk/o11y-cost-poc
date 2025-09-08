@@ -378,6 +378,9 @@ class CostCalculator:
             machine_type = usage.get("machine_type", "unknown")
             zone = usage.get("zone", "unknown")
             is_preemptible = usage.get("is_preemptible", False)
+            # GPU information will be added by gce_config_service
+            gpu_type = usage.get("gpu_type", None)
+            gpu_count = usage.get("gpu_count", 0)
             
             # Find which SKU category this metric belongs to
             for category, metrics in self.config.gce_sku_categories.items():
@@ -386,13 +389,22 @@ class CostCalculator:
                     
                     # Track per-instance usage
                     if instance_id not in sku_usage[category]["instances"]:
-                        sku_usage[category]["instances"][instance_id] = {
+                        instance_data = {
                             "usage": 0.0,
                             "machine_type": machine_type,
                             "zone": zone,
                             "is_preemptible": is_preemptible,
+                            "gpu_type": gpu_type,
+                            "gpu_count": gpu_count,
                         }
-                    sku_usage[category]["instances"][instance_id]["usage"] += value
+                        sku_usage[category]["instances"][instance_id] = instance_data
+                    else:
+                        # Update with latest GPU info if available
+                        sku_usage[category]["instances"][instance_id]["usage"] += value
+                        if gpu_type:
+                            sku_usage[category]["instances"][instance_id]["gpu_type"] = gpu_type
+                            sku_usage[category]["instances"][instance_id]["gpu_count"] = gpu_count
+                    
                     sku_usage[category]["machine_types"].add(machine_type)
                     break
         
@@ -411,6 +423,8 @@ class CostCalculator:
                     machine_type = instance_info["machine_type"]
                     zone = instance_info["zone"]
                     is_preemptible = instance_info["is_preemptible"]
+                    gpu_type = instance_info.get("gpu_type")
+                    gpu_count = instance_info.get("gpu_count", 0)
                     
                     # Get machine-type specific price
                     machine_price = self.gce_pricing_service.get_machine_type_price(
@@ -432,7 +446,35 @@ class CostCalculator:
                     
                     # Uptime is in seconds, convert to hours
                     hours = instance_info["usage"] / 3600.0
-                    estimated_cost += hours * machine_price
+                    instance_cost = hours * machine_price
+                    
+                    # Add GPU cost if instance has GPUs attached
+                    if gpu_type and gpu_count > 0:
+                        gpu_price = self.gce_pricing_service.get_gpu_price(
+                            gpu_type, zone, is_preemptible, gpu_count
+                        )
+                        if gpu_price is not None:
+                            # GPU price is already multiplied by count
+                            gpu_cost = hours * gpu_price
+                            instance_cost += gpu_cost
+                            logger.info(
+                                "Added GPU cost to instance",
+                                instance_id=instance_id,
+                                gpu_type=gpu_type,
+                                gpu_count=gpu_count,
+                                gpu_cost=gpu_cost,
+                                total_instance_cost=instance_cost
+                            )
+                        else:
+                            logger.warning(
+                                "GPU pricing not found for instance",
+                                instance_id=instance_id,
+                                gpu_type=gpu_type,
+                                zone=zone,
+                                is_preemptible=is_preemptible
+                            )
+                    
+                    estimated_cost += instance_cost
                 
                 # Calculate average price for display
                 if usage_info["instances"]:
@@ -453,10 +495,13 @@ class CostCalculator:
             # 1. Get the provisioned disk size and type for each VM.
             # 2. Calculate the cost based on the pricing for that disk type.
             # This requires a different approach, likely involving the GCE API to get disk configurations.
+            
+            # NOTE: GPU costs are now integrated into the compute_time calculation above.
+            # GPUs are billed based on attachment time to instances, so their costs are added
+            # to the instance compute costs when GPU information is present.
 
             # TODO: Add other missing cost components for a more complete picture:
             #   - Persistent disk provisioned space and snapshots
-            #   - GPU costs
             #   - Static IP address costs
             #   - Cloud Storage costs
 

@@ -78,6 +78,24 @@ class GCEConfigService:
                 for item in instance.metadata.items:
                     metadata[item.key] = item.value
             
+            # Extract GPU/accelerator information
+            gpu_type = None
+            gpu_count = 0
+            if hasattr(instance, 'guest_accelerators') and instance.guest_accelerators:
+                # GCE API returns accelerators as a list
+                for accelerator in instance.guest_accelerators:
+                    if accelerator.accelerator_type:
+                        # Extract type from URL format: zones/us-central1-a/acceleratorTypes/nvidia-tesla-t4
+                        gpu_type = accelerator.accelerator_type.split('/')[-1]
+                        gpu_count += accelerator.accelerator_count if accelerator.accelerator_count else 0
+                
+                logger.info(
+                    "Found GPU accelerators on instance",
+                    instance_id=instance_id,
+                    gpu_type=gpu_type,
+                    gpu_count=gpu_count
+                )
+            
             details = {
                 "instance_id": instance_id,
                 "name": instance.name,
@@ -90,7 +108,9 @@ class GCEConfigService:
                 "network_interfaces": network_interfaces,
                 "labels": labels,
                 "metadata": metadata,
-                "creation_timestamp": instance.creation_timestamp
+                "creation_timestamp": instance.creation_timestamp,
+                "gpu_type": gpu_type,
+                "gpu_count": gpu_count
             }
             
             self._instance_cache[cache_key] = details
@@ -210,6 +230,10 @@ class GCEConfigService:
                 metric["is_preemptible"] = details.get("is_preemptible", False)
                 metric["instance_name"] = details.get("name", instance_id)
                 metric["instance_status"] = details.get("status", "UNKNOWN")
+                
+                # Add GPU information if present
+                metric["gpu_type"] = details.get("gpu_type", None)
+                metric["gpu_count"] = details.get("gpu_count", 0)
                 
                 # Add instance labels to metric labels
                 if "labels" not in metric:
