@@ -221,6 +221,7 @@ class CostCalculator:
                     "resource_count": 0,
                     "labels": {
                         "sku_type": category,
+                        "service_type": "cloudrun",
                         "aggregation": "project_total",
                     },
                 })
@@ -313,6 +314,7 @@ class CostCalculator:
                 "resource_count": len(usage_info["resources"]),
                 "labels": {
                     "sku_type": category,
+                    "service_type": "cloudrun",
                     "aggregation": "project_total",
                 },
             })
@@ -390,7 +392,7 @@ class CostCalculator:
                     # Track per-instance usage
                     if instance_id not in sku_usage[category]["instances"]:
                         instance_data = {
-                            "usage": 0.0,
+                            "usage": 0.0,  # Always initialize to 0
                             "machine_type": machine_type,
                             "zone": zone,
                             "is_preemptible": is_preemptible,
@@ -398,12 +400,28 @@ class CostCalculator:
                             "gpu_count": gpu_count,
                         }
                         sku_usage[category]["instances"][instance_id] = instance_data
+                        logger.debug(
+                            "New instance seen for GCE SKU category",
+                            instance_id=instance_id,
+                            category=category,
+                            initial_value=value  # Log what value we're about to add
+                        )
                     else:
-                        # Update with latest GPU info if available
-                        sku_usage[category]["instances"][instance_id]["usage"] += value
+                        # Update GPU info if available for existing instances
                         if gpu_type:
                             sku_usage[category]["instances"][instance_id]["gpu_type"] = gpu_type
                             sku_usage[category]["instances"][instance_id]["gpu_count"] = gpu_count
+
+                    # Always add the value, whether new or existing instance
+                    sku_usage[category]["instances"][instance_id]["usage"] += value
+                    
+                    logger.debug(
+                        "Updated usage for instance",
+                        instance_id=instance_id,
+                        category=category,
+                        added_usage=value,
+                        new_total_usage=sku_usage[category]["instances"][instance_id]["usage"]
+                    )
                     
                     sku_usage[category]["machine_types"].add(machine_type)
                     break

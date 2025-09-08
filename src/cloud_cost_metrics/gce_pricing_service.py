@@ -16,8 +16,8 @@ class GCEPricingService:
     REQUIRED_METRICS = [
         "compute.googleapis.com/instance/uptime",  # VM instance hours
         "compute.googleapis.com/instance/network/sent_bytes_count",  # Network egress
-        "compute.googleapis.com/instance/disk/read_bytes_count",  # Disk operations
-        "compute.googleapis.com/instance/disk/write_bytes_count",  # Disk operations
+        # Note: Disk I/O metrics removed as they don't directly map to billing
+        # Disk costs are based on provisioned storage, not I/O operations
     ]
     
     # Machine type prefixes for SKU matching
@@ -367,21 +367,9 @@ class GCEPricingService:
                     }
                     logger.info("Discovered Network Egress SKU", sku_id=sku.sku_id, description=sku.description)
                 
-                # Persistent disk operations
-                elif "pd" in description and "iops" in description:
-                    discovered_skus["compute.googleapis.com/instance/disk/read_bytes_count"] = {
-                        "service_id": compute_service_id,
-                        "sku_id": sku.sku_id,
-                        "description": sku.description,
-                        "category": "disk_operations"
-                    }
-                    discovered_skus["compute.googleapis.com/instance/disk/write_bytes_count"] = {
-                        "service_id": compute_service_id,
-                        "sku_id": sku.sku_id,
-                        "description": sku.description,
-                        "category": "disk_operations"
-                    }
-                    logger.info("Discovered Disk Operations SKU", sku_id=sku.sku_id, description=sku.description)
+                # Note: Disk operations SKU discovery removed
+                # Disk costs are based on provisioned storage, not I/O operations
+                # This would require querying disk configurations from the GCE API
             
             # Cache the results
             self._discovered_skus = discovered_skus
